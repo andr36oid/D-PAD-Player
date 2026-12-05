@@ -881,6 +881,7 @@ class PlaybackService : Service() {
     }
 
     private fun recordPlayStat(trackId: Long) {
+        if (trackId < 0) return
         serviceScope.launch(Dispatchers.IO) {
             try {
                 val db = com.example.dpadplayer.db.AppDatabase.getInstance(applicationContext)

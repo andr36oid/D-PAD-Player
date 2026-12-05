@@ -7,12 +7,14 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.MediaMetadataRetriever
 import android.media.audiofx.AudioEffect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.provider.Settings
+import android.provider.OpenableColumns
 import android.view.KeyEvent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -25,7 +27,10 @@ import com.example.dpadplayer.playback.PlaybackService
 import com.example.dpadplayer.playback.Track
 import com.example.dpadplayer.db.PlaylistEntity
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
@@ -50,11 +55,12 @@ class MainActivity : AppCompatActivity() {
     // Service binding
     private var service: PlaybackService? = null
     private var bound = false
+    private var pendingAudio: Uri? = null
+    private var openAudioJob: Job? = null
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             service = (binder as PlaybackService.LocalBinder).getService()
-            bound = true
             // Push current track list into service only if the service queue is empty
             viewModel.tracks.value?.let { tracks ->
                 if (service!!.tracks.isEmpty() && tracks.isNotEmpty()) {
@@ -70,17 +76,22 @@ class MainActivity : AppCompatActivity() {
             viewModel.setQueue(service!!.tracks.toList())
             
             setupServiceCallbacks()
+            playPendingAudio()
         }
         override fun onServiceDisconnected(name: ComponentName) {
-            bound = false
             service = null
         }
     }
 
     private val requestPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
-            if (hasStoragePermission()) onPermissionGranted()
-            else showStoragePermissionRequiredDialog()
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            if (hasStoragePermission()) {
+                onPermissionGranted()
+                playPendingAudio()
+            } else {
+                if (pendingAudio?.scheme == "file") pendingAudio = null
+                showStoragePermissionRequiredDialog()
+            }
         }
 
     // ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -102,19 +113,122 @@ class MainActivity : AppCompatActivity() {
                 .commit()
         }
 
-        checkPermissionsAndLoad()
+        if (savedInstanceState == null) {
+            pendingAudio = audioUri(intent)
+        } else {
+            pendingAudio = savedInstanceState.getString(STATE_PENDING_AUDIO)?.let(Uri::parse)
+        }
+        when {
+            audioUri(intent)?.scheme != "content" -> checkPermissionsAndLoad()
+            hasStoragePermission() -> onPermissionGranted()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val uri = audioUri(intent) ?: return
+        setIntent(intent)
+        openAudioJob?.cancel()
+        pendingAudio = uri
+        if (uri.scheme == "file" && !hasStoragePermission()) {
+            checkPermissionsAndLoad()
+        } else {
+            playPendingAudio()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(STATE_PENDING_AUDIO, pendingAudio?.toString())
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun audioUri(intent: Intent): Uri? {
+        if (intent.action != Intent.ACTION_VIEW) return null
+        return intent.data?.takeIf { it.scheme == "file" || it.scheme == "content" }
+    }
+
+    private fun playPendingAudio() {
+        val activeService = service ?: return
+        val uri = pendingAudio ?: return
+        if (uri.scheme == "file" && !hasStoragePermission()) return
+        if (openAudioJob?.isActive == true) return
+
+        openAudioJob = lifecycleScope.launch {
+            val track = withContext(Dispatchers.IO) { readExternalTrack(uri) }
+            if (service != activeService || pendingAudio != uri) return@launch
+            pendingAudio = null
+            activeService.playTracks(listOf(track), 0)
+            openPlayer()
+        }
+    }
+
+    private fun readExternalTrack(uri: Uri): Track {
+        val displayName = if (uri.scheme == "content") {
+            val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
+            runCatching {
+                contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (column >= 0 && cursor.moveToFirst()) cursor.getString(column) else null
+                }
+            }.getOrNull()
+        } else {
+            uri.lastPathSegment
+        }
+        val fallbackTitle = displayName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
+            ?: getString(R.string.title_now_playing)
+        val retriever = MediaMetadataRetriever()
+        var title = fallbackTitle
+        var artist = ""
+        var album = ""
+        var duration = 0L
+        try {
+            retriever.setDataSource(this, uri)
+            title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                ?.takeIf { it.isNotBlank() } ?: fallbackTitle
+            artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).orEmpty()
+            album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty()
+            duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+        } catch (_: RuntimeException) {
+            // ExoPlayer can still open audio that the metadata retriever does not support.
+        } finally {
+            runCatching { retriever.release() }
+        }
+        return Track(
+            id = uri.hashCode().toLong() + Int.MIN_VALUE - 1L,
+            uri = uri,
+            filePath = "",
+            title = title,
+            sortTitle = title,
+            artist = artist,
+            sortArtist = artist,
+            albumArtist = artist,
+            sortAlbumArtist = artist,
+            album = album,
+            sortAlbum = album,
+            albumId = 0,
+            trackNumber = 0,
+            discNumber = 0,
+            year = 0,
+            genre = "",
+            duration = duration,
+            dateAdded = 0,
+            albumArtUri = Uri.EMPTY,
+            mediaStoreAlbumArtUri = Uri.EMPTY,
+        )
     }
 
     override fun onStart() {
         super.onStart()
         Intent(this, PlaybackService::class.java).also { intent ->
             ContextCompat.startForegroundService(this, intent)
-            bindService(intent, connection, BIND_AUTO_CREATE)
+            bound = bindService(intent, connection, BIND_AUTO_CREATE)
         }
     }
 
     override fun onStop() {
         super.onStop()
+        openAudioJob?.cancel()
         android.util.Log.d("MainAct", "onStop bound=$bound")
         if (bound) {
             service?.onTrackChanged         = null
@@ -126,6 +240,7 @@ class MainActivity : AppCompatActivity() {
             service?.onSleepTimerChanged    = null
             unbindService(connection)
             bound = false
+            service = null
         }
     }
 
@@ -561,6 +676,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val STATE_PENDING_AUDIO = "pending_audio"
         const val TAG_HOME     = "home"
         const val TAG_LIBRARY  = "library"
         const val TAG_PLAYER   = "player"
